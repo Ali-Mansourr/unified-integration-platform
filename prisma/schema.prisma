@@ -1,0 +1,343 @@
+// Prisma Schema for Unified Integration Platform
+// Domain: Multi-channel E-commerce Order Aggregation
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// PROVIDER MANAGEMENT
+// ============================================
+
+model Provider {
+  id          String         @id @default(uuid())
+  code        String         @unique // e.g., "shopify", "woocommerce"
+  name        String
+  type        ProviderType
+  status      ProviderStatus @default(ACTIVE)
+  config      Json           @default("{}")
+  
+  // Health tracking
+  lastSuccessAt   DateTime?
+  lastFailureAt   DateTime?
+  consecutiveFailures Int     @default(0)
+  healthScore     Float       @default(100) // 0-100, calculated over time
+  
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+  
+  // Relations
+  ingestionRuns   IngestionRun[]
+  rawPayloads     RawPayload[]
+  orders          Order[]
+  healthHistory   ProviderHealthSnapshot[]
+  
+  @@index([status])
+  @@index([code])
+}
+
+enum ProviderType {
+  POLLING     // Scheduled fetch from external API
+  WEBHOOK     // Event-driven, receives pushes
+}
+
+enum ProviderStatus {
+  ACTIVE
+  INACTIVE
+  DEGRADED    // Working but with issues
+  FAILED      // Completely non-functional
+}
+
+// ============================================
+// INGESTION TRACKING
+// ============================================
+
+model IngestionRun {
+  id          String          @id @default(uuid())
+  providerId  String
+  provider    Provider        @relation(fields: [providerId], references: [id])
+  
+  type        IngestionType
+  status      IngestionStatus @default(PENDING)
+  
+  // Timing
+  startedAt   DateTime        @default(now())
+  completedAt DateTime?
+  
+  // Statistics
+  recordsReceived   Int       @default(0)
+  recordsProcessed  Int       @default(0)
+  recordsFailed     Int       @default(0)
+  
+  // Error tracking
+  errorType     ErrorType?
+  errorMessage  String?
+  errorDetails  Json?
+  
+  // Metadata
+  triggerSource TriggerSource @default(SCHEDULED)
+  metadata      Json          @default("{}")
+  
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  
+  // Relations
+  rawPayloads   RawPayload[]
+  errors        IngestionError[]
+  
+  @@index([providerId, status])
+  @@index([startedAt])
+  @@index([status])
+}
+
+enum IngestionType {
+  FULL_SYNC       // Complete data fetch
+  INCREMENTAL     // Delta/changes only
+  WEBHOOK_EVENT   // Single event from webhook
+  MANUAL_RETRY    // Manual re-ingestion
+}
+
+enum IngestionStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  PARTIALLY_COMPLETED
+  FAILED
+  RETRYING
+}
+
+enum TriggerSource {
+  SCHEDULED   // Cron/interval triggered
+  WEBHOOK     // External webhook call
+  MANUAL      // API/UI triggered
+  RETRY       // Automatic retry
+}
+
+enum ErrorType {
+  PROVIDER_ERROR      // External API error
+  VALIDATION_ERROR    // Schema/data validation failed
+  PROCESSING_ERROR    // Internal processing error
+  NETWORK_ERROR       // Connection issues
+  RATE_LIMIT_ERROR    // Provider rate limiting
+  AUTH_ERROR          // Authentication failed
+}
+
+// ============================================
+// RAW PAYLOAD STORAGE (for replay capability)
+// ============================================
+
+model RawPayload {
+  id              String        @id @default(uuid())
+  providerId      String
+  provider        Provider      @relation(fields: [providerId], references: [id])
+  ingestionRunId  String
+  ingestionRun    IngestionRun  @relation(fields: [ingestionRunId], references: [id])
+  
+  // Original data
+  externalId      String        // ID from the provider
+  payload         Json          // Raw JSON payload
+  payloadHash     String        // For deduplication
+  
+  // Processing status
+  processed       Boolean       @default(false)
+  processedAt     DateTime?
+  
+  // Schema drift detection
+  schemaVersion   String?
+  schemaChanged   Boolean       @default(false)
+  
+  receivedAt      DateTime      @default(now())
+  
+  @@unique([providerId, externalId])
+  @@index([providerId, processed])
+  @@index([ingestionRunId])
+  @@index([payloadHash])
+}
+
+// ============================================
+// CANONICAL DATA MODEL - Orders
+// ============================================
+
+model Order {
+  id              String        @id @default(uuid())
+  providerId      String
+  provider        Provider      @relation(fields: [providerId], references: [id])
+  
+  // External reference
+  externalId      String
+  externalNumber  String?       // Human-readable order number
+  
+  // Core order data (canonical model)
+  status          OrderStatus
+  currency        String        @default("USD")
+  subtotal        Decimal       @db.Decimal(12, 2)
+  taxAmount       Decimal       @db.Decimal(12, 2) @default(0)
+  shippingAmount  Decimal       @db.Decimal(12, 2) @default(0)
+  discountAmount  Decimal       @db.Decimal(12, 2) @default(0)
+  totalAmount     Decimal       @db.Decimal(12, 2)
+  
+  // Customer info (normalized)
+  customerEmail   String?
+  customerName    String?
+  customerPhone   String?
+  
+  // Addresses
+  shippingAddress Json?
+  billingAddress  Json?
+  
+  // Timestamps (from source)
+  orderedAt       DateTime
+  paidAt          DateTime?
+  shippedAt       DateTime?
+  deliveredAt     DateTime?
+  cancelledAt     DateTime?
+  
+  // Internal timestamps
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  
+  // Relations
+  items           OrderItem[]
+  
+  @@unique([providerId, externalId])
+  @@index([status])
+  @@index([orderedAt])
+  @@index([customerEmail])
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+model OrderItem {
+  id              String        @id @default(uuid())
+  orderId         String
+  order           Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  
+  // External reference
+  externalId      String?
+  
+  // Product info (normalized)
+  sku             String?
+  name            String
+  quantity        Int
+  unitPrice       Decimal       @db.Decimal(12, 2)
+  totalPrice      Decimal       @db.Decimal(12, 2)
+  
+  // Additional attributes
+  attributes      Json          @default("{}")
+  
+  createdAt       DateTime      @default(now())
+  
+  @@index([orderId])
+  @@index([sku])
+}
+
+// ============================================
+// ERROR TRACKING
+// ============================================
+
+model IngestionError {
+  id              String        @id @default(uuid())
+  ingestionRunId  String
+  ingestionRun    IngestionRun  @relation(fields: [ingestionRunId], references: [id], onDelete: Cascade)
+  
+  type            ErrorType
+  message         String
+  details         Json?
+  
+  // Context
+  recordExternalId String?      // Which record caused the error
+  rawPayload      Json?         // Snapshot of problematic data
+  stackTrace      String?
+  
+  // Resolution
+  resolved        Boolean       @default(false)
+  resolvedAt      DateTime?
+  resolution      String?
+  
+  createdAt       DateTime      @default(now())
+  
+  @@index([ingestionRunId])
+  @@index([type])
+  @@index([resolved])
+}
+
+// ============================================
+// PROVIDER HEALTH TRACKING
+// ============================================
+
+model ProviderHealthSnapshot {
+  id              String        @id @default(uuid())
+  providerId      String
+  provider        Provider      @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  
+  // Metrics at snapshot time
+  healthScore     Float
+  successRate     Float         // Percentage 0-100
+  avgResponseTime Int?          // milliseconds
+  
+  // Counts for the period
+  totalRequests   Int           @default(0)
+  successCount    Int           @default(0)
+  failureCount    Int           @default(0)
+  
+  // Period
+  periodStart     DateTime
+  periodEnd       DateTime
+  
+  createdAt       DateTime      @default(now())
+  
+  @@index([providerId, periodStart])
+}
+
+// ============================================
+// SYSTEM METRICS
+// ============================================
+
+model SystemMetric {
+  id          String        @id @default(uuid())
+  name        String
+  value       Float
+  labels      Json          @default("{}")
+  recordedAt  DateTime      @default(now())
+  
+  @@index([name, recordedAt])
+}
+
+// ============================================
+// AUTHENTICATION
+// ============================================
+
+model User {
+  id          String        @id @default(uuid())
+  email       String        @unique
+  password    String        // Hashed
+  name        String
+  role        UserRole      @default(OPERATOR)
+  
+  isActive    Boolean       @default(true)
+  lastLoginAt DateTime?
+  
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  
+  @@index([email])
+}
+
+enum UserRole {
+  ADMIN
+  OPERATOR
+  VIEWER
+}
